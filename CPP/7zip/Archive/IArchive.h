@@ -238,6 +238,14 @@ SetOperationResult()
 
 Z7_IFACE_CONSTR_ARCHIVE_SUB(IArchiveExtractCallback, IProgress, 0x20)
 
+/* Optional output decision without filesystem mutation for decoders that must
+   validate an encrypted entry before GetStream(kExtract) touches a destination.
+   isSkipped: 0 = output expected, 1 = skip, -1 = preview unavailable. */
+#define Z7_IFACEM_IArchiveExtractCallbackPreflight(x) \
+  x(IsExtractSkipped(UInt32 index, Int32 *isSkipped)) \
+
+Z7_IFACE_CONSTR_ARCHIVE(IArchiveExtractCallbackPreflight, 0x23)
+
 
 
 /*

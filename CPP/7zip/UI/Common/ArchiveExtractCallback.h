@@ -321,6 +321,7 @@ struct CPostLinks
 
 class CArchiveExtractCallback Z7_final:
   public IArchiveExtractCallback,
+  public IArchiveExtractCallbackPreflight,
   public IArchiveExtractCallbackMessage2,
   public ICryptoGetTextPassword,
   public ICompressProgressInfo,
@@ -333,6 +334,7 @@ class CArchiveExtractCallback Z7_final:
 {
   /* IArchiveExtractCallback, */
   Z7_COM_QI_BEGIN2(IArchiveExtractCallbackMessage2)
+  Z7_COM_QI_ENTRY(IArchiveExtractCallbackPreflight)
   Z7_COM_QI_ENTRY(ICryptoGetTextPassword)
   Z7_COM_QI_ENTRY(ICompressProgressInfo)
 #ifndef Z7_SFX
@@ -345,6 +347,7 @@ class CArchiveExtractCallback Z7_final:
 
   Z7_IFACE_COM7_IMP(IProgress)
   Z7_IFACE_COM7_IMP(IArchiveExtractCallback)
+  Z7_IFACE_COM7_IMP(IArchiveExtractCallbackPreflight)
   Z7_IFACE_COM7_IMP(IArchiveExtractCallbackMessage2)
   Z7_IFACE_COM7_IMP(ICryptoGetTextPassword)
   Z7_IFACE_COM7_IMP(ICompressProgressInfo)
@@ -359,6 +362,15 @@ class CArchiveExtractCallback Z7_final:
   // bool Write_MTime;
   bool _stdOutMode;
   bool _testMode;
+  bool _preflightProbe;
+  bool _preflightSkipResult;
+  bool _preflightUnavailable;
+  bool _preflightSkipPending;
+  UInt32 _preflightSkipIndex;
+  bool _preflightOverwriteApproved;
+  bool _preflightOverwriteActive;
+  UInt32 _preflightOverwriteIndex;
+  FString _preflightOverwritePath;
   bool _removePartsForAltStreams;
 public:
   bool Is_elimPrefix_Mode;
@@ -596,7 +608,7 @@ private:
   void CorrectPathParts();
   void CreateFolders();
   
-  HRESULT CheckExistFile(FString &fullProcessedPath, bool &needExit);
+  HRESULT CheckExistFile(FString &fullProcessedPath, bool &needExit, bool preview = false);
   HRESULT GetExtractStream(CMyComPtr<ISequentialOutStream> &outStreamLoc, bool &needExit);
   HRESULT GetItem(UInt32 index);
 

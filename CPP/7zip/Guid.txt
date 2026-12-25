@@ -103,6 +103,7 @@
   20  IArchiveExtractCallback
   21  IArchiveExtractCallbackMessage  (deprecated in v23)
   22  IArchiveExtractCallbackMessage2 (new in v23)
+  23  IArchiveExtractCallbackPreflight
   
   30  IArchiveOpenVolumeCallback
   40  IInArchiveGetStream

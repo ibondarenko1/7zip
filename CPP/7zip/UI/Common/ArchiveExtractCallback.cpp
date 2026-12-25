@@ -305,6 +305,14 @@ CArchiveExtractCallback::CArchiveExtractCallback():
     _arc(NULL),
     _multiArchives(false)
 {
+  _preflightProbe = false;
+  _preflightSkipResult = false;
+  _preflightUnavailable = false;
+  _preflightSkipPending = false;
+  _preflightSkipIndex = 0;
+  _preflightOverwriteApproved = false;
+  _preflightOverwriteActive = false;
+  _preflightOverwriteIndex = 0;
   #ifdef Z7_USE_SECURITY_CODE
   _saclEnabled = InitLocalPrivileges();
   #endif
@@ -1243,7 +1251,7 @@ void CArchiveExtractCallback::CreateFolders()
   (needExit = true) means that we must exit GetStream() even for S_OK result.
 */
 
-HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool &needExit)
+HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool &needExit, bool preview)
 {
   needExit = true; // it was set already before
 
@@ -1256,21 +1264,33 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
     
     if (_overwriteMode == NExtract::NOverwriteMode::kAsk)
     {
-      const int slashPos = fullProcessedPath.ReverseFind_PathSepar();
-      const FString realFullProcessedPath = fullProcessedPath.Left((unsigned)(slashPos + 1)) + fileInfo.Name;
-  
-      /* (fileInfo) can be symbolic link.
-         we can show final file properties here. */
-
-      FILETIME ft1;
-      FiTime_To_FILETIME(fileInfo.MTime, ft1);
-
       Int32 overwriteResult;
-      RINOK(_extractCallback2->AskOverwrite(
-          fs2us(realFullProcessedPath), &ft1, &fileInfo.Size, _item.Path,
-          _fi.MTime.Def ? &_fi.MTime.FT : NULL,
-          _curSize_Defined ? &_curSize : NULL,
-          &overwriteResult))
+      if (!preview && _preflightOverwriteActive
+          && _preflightOverwriteIndex == _index
+          && _preflightOverwritePath == fullProcessedPath)
+      {
+        overwriteResult = NOverwriteAnswer::kYes;
+        _preflightOverwriteActive = false;
+      }
+      else
+      {
+        if (!preview)
+          _preflightOverwriteActive = false;
+        const int slashPos = fullProcessedPath.ReverseFind_PathSepar();
+        const FString realFullProcessedPath = fullProcessedPath.Left((unsigned)(slashPos + 1)) + fileInfo.Name;
+  
+        /* (fileInfo) can be symbolic link.
+           we can show final file properties here. */
+
+        FILETIME ft1;
+        FiTime_To_FILETIME(fileInfo.MTime, ft1);
+
+        RINOK(_extractCallback2->AskOverwrite(
+            fs2us(realFullProcessedPath), &ft1, &fileInfo.Size, _item.Path,
+            _fi.MTime.Def ? &_fi.MTime.FT : NULL,
+            _curSize_Defined ? &_curSize : NULL,
+            &overwriteResult))
+      }
           
       switch (overwriteResult)
       {
@@ -1283,6 +1303,12 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
           return S_OK;
     
         case NOverwriteAnswer::kYes:
+          if (preview)
+          {
+            _preflightOverwriteApproved = true;
+            _preflightOverwriteIndex = _index;
+            _preflightOverwritePath = fullProcessedPath;
+          }
           break;
         case NOverwriteAnswer::kYesToAll:
           _overwriteMode = NExtract::NOverwriteMode::kOverwrite;
@@ -1294,6 +1320,12 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
           return E_FAIL;
       }
     } // NExtract::NOverwriteMode::kAsk
+
+    if (preview)
+    {
+      needExit = false;
+      return S_OK;
+    }
 
     if (_overwriteMode == NExtract::NOverwriteMode::kRename)
     {
@@ -1345,6 +1377,13 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
   }
   else // not Find(fullProcessedPath)
   {
+    if (!preview)
+      _preflightOverwriteActive = false;
+    if (preview)
+    {
+      needExit = false;
+      return S_OK;
+    }
     #if defined(_WIN32) && !defined(UNDER_CE)
     // we need to clear READ-ONLY of parent before creating alt stream
     const int colonPos = NName::FindAltStreamColon(fullProcessedPath);
@@ -1395,7 +1434,7 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
   CorrectPathParts();
   UString processedPath (MakePathFromParts(_item.PathParts));
   
-  if (!isAnti)
+  if (!isAnti && !_preflightProbe)
   {
     // 21.04: CreateFolders doesn't change (_item.PathParts)
     CreateFolders();
@@ -1423,6 +1462,15 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
     }
   }
   #endif // SUPPORT_ALT_STREAMS
+
+  if (_preflightProbe)
+  {
+    // Resolve overwrite interaction without mutating the filesystem.
+    bool needExit = true;
+    RINOK(CheckExistFile(fullProcessedPath, needExit, true))
+    _preflightSkipResult = needExit;
+    return S_OK;
+  }
 
   if (_item.IsDir)
   {
@@ -1701,6 +1749,20 @@ Z7_COM7F_IMF(CArchiveExtractCallback::GetStream(const UInt32 index, ISequentialO
   COM_TRY_BEGIN
 
   *outStream = NULL;
+  const bool skipPending = !_preflightProbe && _preflightSkipPending
+      && _preflightSkipIndex == index;
+  _preflightOverwriteActive = !_preflightProbe
+      && askExtractMode == NArchive::NExtract::NAskMode::kExtract
+      && _preflightOverwriteApproved && _preflightOverwriteIndex == index;
+  _preflightOverwriteApproved = false;
+  struct CApprovalReset
+  {
+    bool &Active;
+    CApprovalReset(bool &active): Active(active) {}
+    ~CApprovalReset() { Active = false; }
+  } approvalReset(_preflightOverwriteActive);
+  if (!_preflightProbe)
+    _preflightSkipPending = false;
 
   #ifndef Z7_SFX
   if (_hashStream)
@@ -1775,6 +1837,12 @@ Z7_COM7F_IMF(CArchiveExtractCallback::GetStream(const UInt32 index, ISequentialO
       _position = prop.uhVal.QuadPart;
       _isSplit = true;
     }
+  }
+
+  if (_preflightProbe && _isSplit)
+  {
+    _preflightUnavailable = true;
+    return S_OK;
   }
 
 #ifdef SUPPORT_LINKS
@@ -1954,6 +2022,10 @@ Z7_COM7F_IMF(CArchiveExtractCallback::GetStream(const UInt32 index, ISequentialO
 
   if (askExtractMode == NArchive::NExtract::NAskMode::kExtract && !_testMode)
   {
+    if (skipPending)
+    {
+      return S_OK;
+    }
     if (_stdOutMode)
       outStreamLoc = new CStdOutFileStream;
     else
@@ -2003,6 +2075,49 @@ Z7_COM7F_IMF(CArchiveExtractCallback::GetStream(const UInt32 index, ISequentialO
   
   return S_OK;
 
+  COM_TRY_END
+}
+
+
+Z7_COM7F_IMF(CArchiveExtractCallback::IsExtractSkipped(UInt32 index, Int32 *isSkipped))
+{
+  COM_TRY_BEGIN
+  *isSkipped = 0;
+  // Interactive overwrite asks run in the preview before password validation.
+  if (_testMode || _stdOutMode)
+  {
+    *isSkipped = -1;
+    return S_OK;
+  }
+  #ifndef Z7_SFX
+  if (ExtractToStreamCallback)
+  {
+    *isSkipped = -1;
+    return S_OK;
+  }
+  #endif
+
+  _preflightProbe = true;
+  _preflightUnavailable = false;
+  _preflightOverwriteApproved = false;
+  // Early GetStream returns are selection skips.  GetExtractStream sets this
+  // to false only when a destination is actually expected.
+  _preflightSkipResult = true;
+  CMyComPtr<ISequentialOutStream> ignored;
+  const HRESULT result = GetStream(index, &ignored, NArchive::NExtract::NAskMode::kExtract);
+  _preflightProbe = false;
+  if (result == S_OK && _preflightUnavailable)
+  {
+    *isSkipped = -1;
+    return S_OK;
+  }
+  if (result == S_OK && _preflightSkipResult)
+  {
+    *isSkipped = 1;
+    _preflightSkipPending = true;
+    _preflightSkipIndex = index;
+  }
+  return result;
   COM_TRY_END
 }
 

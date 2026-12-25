@@ -862,12 +862,25 @@ class CZipDecoder
   CMyComPtr2<ISequentialInStream, CFilterCoder> filterStream;
   CMyComPtr<ICryptoGetTextPassword> getTextPassword;
   CObjectVector<CMethodItem> methodItems;
+  AString _preflightPassword;
+  bool _hasPreflightPassword;
 
   CLzmaDecoder *lzmaDecoderSpec;
 public:
   CZipDecoder():
+      _hasPreflightPassword(false),
       lzmaDecoderSpec(NULL)
     {}
+  ~CZipDecoder() { ClearPreflightPassword(); }
+
+  void ClearPreflightPassword()
+  {
+    _preflightPassword.Wipe_and_Empty();
+    _hasPreflightPassword = false;
+  }
+
+  HRESULT CheckPasswordHeader(ISequentialInStream *inStream,
+      const CItemEx &item, bool wzAesMode, bool pkAesMode, Int32 &res);
 
   HRESULT Decode(
     DECL_EXTERNAL_CODECS_LOC_VARS
@@ -878,8 +891,58 @@ public:
     #ifndef Z7_ST
     UInt32 numThreads, UInt64 memUsage,
     #endif
-    Int32 &res);
+    Int32 &res, bool verifyBeforeOutput = false);
 };
+
+Z7_CLASS_IMP_NOQIB_1(
+  CNullCompressProgress
+  , ICompressProgressInfo
+)
+};
+
+Z7_COM7F_IMF(CNullCompressProgress::SetRatioInfo(const UInt64 *, const UInt64 *))
+{
+  return S_OK;
+}
+
+
+HRESULT CZipDecoder::CheckPasswordHeader(ISequentialInStream *inStream,
+    const CItemEx &item, bool wzAesMode, bool pkAesMode, Int32 &res)
+{
+  HRESULT result;
+  if (wzAesMode)
+  {
+    result = _wzAesDecoder->ReadHeader(inStream);
+    if (result == S_OK && !_wzAesDecoder->Init_and_CheckPassword())
+      res = NExtract::NOperationResult::kWrongPassword;
+  }
+  else if (pkAesMode)
+  {
+    result = _pkAesDecoder->ReadHeader(inStream, item.Crc, item.Size);
+    if (result == S_OK)
+    {
+      bool passwordOK;
+      result = _pkAesDecoder->Init_and_CheckPassword(passwordOK);
+      if (result == S_OK && !passwordOK)
+        res = NExtract::NOperationResult::kWrongPassword;
+    }
+  }
+  else
+  {
+    result = _zipCryptoDecoder->ReadHeader(inStream);
+    if (result == S_OK)
+    {
+      _zipCryptoDecoder->Init_BeforeDecode();
+      // Info-ZIP uses the high byte of File Time instead of CRC when a
+      // descriptor is present.  ZipCrypto checks only one byte here.
+      const Byte check = _zipCryptoDecoder->_header[NCrypto::NZip::kHeaderSize - 1];
+      const Byte expected = (Byte)(item.HasDescriptor() ? (item.Time >> 8) : (item.Crc >> 24));
+      if (check != expected)
+        res = NExtract::NOperationResult::kWrongPassword;
+    }
+  }
+  return result;
+}
 
 
 static HRESULT SkipStreamData(ISequentialInStream *stream,
@@ -978,8 +1041,10 @@ HRESULT CZipDecoder::Decode(
     #ifndef Z7_ST
     UInt32 numThreads, UInt64 memUsage,
     #endif
-    Int32 &res)
+    Int32 &res, bool verifyBeforeOutput)
 {
+  if (verifyBeforeOutput)
+    ClearPreflightPassword();
   res = NExtract::NOperationResult::kHeadersError;
   
   CFilterCoder::C_InStream_Releaser inStreamReleaser;
@@ -1092,11 +1157,19 @@ HRESULT CZipDecoder::Decode(
     
     if (getTextPassword)
     {
-      CMyComBSTR_Wipe password;
-      RINOK(getTextPassword->CryptoGetTextPassword(&password))
       AString_Wipe charPassword;
-      if (password)
+      if (_hasPreflightPassword && !verifyBeforeOutput)
       {
+        charPassword.SetFrom(_preflightPassword.Ptr(), _preflightPassword.Len());
+        _preflightPassword.Wipe_and_Empty();
+        _hasPreflightPassword = false;
+      }
+      else
+      {
+        CMyComBSTR_Wipe password;
+        RINOK(getTextPassword->CryptoGetTextPassword(&password))
+        if (password)
+        {
 #if 0 && defined(_WIN32)
         // do we need UTF-8 passwords here ?
         if (item.GetHostOS() == NFileHeader::NHostOS::kUnix // 24.05
@@ -1125,6 +1198,12 @@ HRESULT CZipDecoder::Decode(
           // 7-Zip >= 17.00 uses CP_ACP   for password decoding
         }
         */
+        }
+        if (verifyBeforeOutput)
+        {
+          _preflightPassword.SetFrom(charPassword.Ptr(), charPassword.Len());
+          _hasPreflightPassword = true;
+        }
       }
       HRESULT result = cryptoSetPassword->CryptoSetPassword(
         (const Byte *)(const char *)charPassword, charPassword.Len());
@@ -1140,6 +1219,9 @@ HRESULT CZipDecoder::Decode(
       return S_OK;
       // RINOK(cryptoSetPassword->CryptoSetPassword(NULL, 0));
     }
+
+    // A preflight decode writes to a null stream and checks the complete
+    // compressed data, CRC and authentication tag before GetStream(kExtract).
   }
   
   unsigned m;
@@ -1260,59 +1342,11 @@ HRESULT CZipDecoder::Decode(
       filterReleaser.FilterCoder = filterStream.ClsPtr();
       filterStream->Filter = cryptoFilter;
       
-      if (wzAesMode)
-      {
-        result = _wzAesDecoder->ReadHeader(inStream);
-        if (result == S_OK)
-        {
-          if (!_wzAesDecoder->Init_and_CheckPassword())
-          {
-            res = NExtract::NOperationResult::kWrongPassword;
-            return S_OK;
-          }
-        }
-      }
-      else if (pkAesMode)
-      {
+      if (pkAesMode)
         isFullStreamExpected = false;
-        result = _pkAesDecoder->ReadHeader(inStream, item.Crc, item.Size);
-        if (result == S_OK)
-        {
-          bool passwOK;
-          result = _pkAesDecoder->Init_and_CheckPassword(passwOK);
-          if (result == S_OK && !passwOK)
-          {
-            res = NExtract::NOperationResult::kWrongPassword;
-            return S_OK;
-          }
-        }
-      }
-      else
-      {
-        result = _zipCryptoDecoder->ReadHeader(inStream);
-        if (result == S_OK)
-        {
-          _zipCryptoDecoder->Init_BeforeDecode();
-          
-          /* Info-ZIP modification to ZipCrypto format:
-               if bit 3 of the general purpose bit flag is set,
-               it uses high byte of 16-bit File Time.
-             Info-ZIP code probably writes 2 bytes of File Time.
-             We check only 1 byte. */
-
-          // UInt32 v1 = GetUi16(_zipCryptoDecoder->_header + NCrypto::NZip::kHeaderSize - 2);
-          // UInt32 v2 = (item.HasDescriptor() ? (item.Time & 0xFFFF) : (item.Crc >> 16));
-
-          Byte v1 = _zipCryptoDecoder->_header[NCrypto::NZip::kHeaderSize - 1];
-          Byte v2 = (Byte)(item.HasDescriptor() ? (item.Time >> 8) : (item.Crc >> 24));
-
-          if (v1 != v2)
-          {
-            res = NExtract::NOperationResult::kWrongPassword;
-            return S_OK;
-          }
-        }
-      }
+      result = CheckPasswordHeader(inStream, item, wzAesMode, pkAesMode, res);
+      if (res == NExtract::NOperationResult::kWrongPassword)
+        return S_OK;
     }
 
     if (result == S_OK)
@@ -1578,10 +1612,13 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
   RINOK(extractCallback->SetTotal(total))
 
   CZipDecoder myDecoder;
+  CMyComPtr<IArchiveExtractCallbackPreflight> preflightCallback;
+  extractCallback->QueryInterface(IID_IArchiveExtractCallbackPreflight, (void **)&preflightCallback);
   UInt64 cur_Unpacked, cur_Packed;
   
   CMyComPtr2_Create<ICompressProgressInfo, CLocalProgress> lps;
   lps->Init(extractCallback, false);
+  CMyComPtr2_Create<ICompressProgressInfo, CNullCompressProgress> nullProgress;
 
   for (i = 0;; i++,
       lps->OutSize += cur_Unpacked,
@@ -1601,11 +1638,22 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
         NExtract::NAskMode::kSkip : testMode ?
         NExtract::NAskMode::kTest :
         NExtract::NAskMode::kExtract;
+    bool checkPasswordBeforeOutput =
+        preflightCallback && askMode == NExtract::NAskMode::kExtract
+        && item.IsEncrypted() && !item.IsDir();
+    if (checkPasswordBeforeOutput)
+    {
+      Int32 isSkipped = 0;
+      RINOK(preflightCallback->IsExtractSkipped(index, &isSkipped))
+      if (isSkipped != 0)
+        checkPasswordBeforeOutput = false;
+    }
 
     Int32 opRes;
     {
     CMyComPtr<ISequentialOutStream> realOutStream;
-    RINOK(extractCallback->GetStream(index, &realOutStream, askMode))
+    if (!checkPasswordBeforeOutput)
+      RINOK(extractCallback->GetStream(index, &realOutStream, askMode))
 
     if (!isLocalOffsetOK)
     {
@@ -1623,9 +1671,12 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
       const HRESULT hres = m_Archive.Read_LocalItem_After_CdItem(item, isAvail, headersError);
       if (hres == S_FALSE)
       {
-        if (item.IsDir() || realOutStream || testMode)
+        if (item.IsDir() || realOutStream || testMode || checkPasswordBeforeOutput)
         {
-          RINOK(extractCallback->PrepareOperation(askMode))
+          if (checkPasswordBeforeOutput)
+            RINOK(extractCallback->GetStream(index, &realOutStream, NExtract::NAskMode::kTest))
+          RINOK(extractCallback->PrepareOperation(
+              checkPasswordBeforeOutput ? NExtract::NAskMode::kTest : askMode))
           realOutStream.Release();
           RINOK(extractCallback->SetOperationResult(
               isAvail ?
@@ -1648,8 +1699,37 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
       continue;
     }
 
+    if (checkPasswordBeforeOutput)
+    {
+      // GetStream(kExtract) may truncate an existing file. Decode to a null
+      // stream first so a late CRC or authentication failure leaves it intact.
+      Int32 passwordRes;
+      RINOK(myDecoder.Decode(
+          EXTERNAL_CODECS_VARS
+          m_Archive, item, NULL, extractCallback, nullProgress,
+          #ifndef Z7_ST
+          _props._numThreads, _props._memUsage_Decompress,
+          #endif
+          passwordRes, true))
+      if (passwordRes == NExtract::NOperationResult::kOK && headersError)
+        passwordRes = NExtract::NOperationResult::kHeadersError;
+      if (passwordRes != NExtract::NOperationResult::kOK)
+      {
+        myDecoder.ClearPreflightPassword();
+        RINOK(extractCallback->GetStream(index, &realOutStream, NExtract::NAskMode::kTest))
+        RINOK(extractCallback->PrepareOperation(NExtract::NAskMode::kTest))
+        realOutStream.Release();
+        RINOK(extractCallback->SetOperationResult(passwordRes))
+        continue;
+      }
+      RINOK(extractCallback->GetStream(index, &realOutStream, askMode))
+    }
+
     if (!testMode && !realOutStream)
+    {
+      myDecoder.ClearPreflightPassword();
       continue;
+    }
 
     RINOK(extractCallback->PrepareOperation(askMode))
 
@@ -1661,6 +1741,7 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
         _props._numThreads, _props._memUsage_Decompress,
         #endif
         opRes);
+    myDecoder.ClearPreflightPassword();
     
     RINOK(hres)
     // realOutStream.Release();
